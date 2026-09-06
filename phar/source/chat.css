@@ -1,11 +1,11 @@
 :root {--color: #2458ff;}
-body {background-color: black;}
-body::before {position: fixed;top: 0;left: 0;width: 100%;height: 100%;content: '';backdrop-filter: blur(10px);}
+body {background-color: black;
+    &::before {position: fixed;top: 0;left: 0;width: 100%;height: 100%;content: '';backdrop-filter: blur(10px);}
+}
 .logo {width: 150px;height: 150px;z-index: 20;cursor: pointer;mix-blend-mode: luminosity;animation-delay: 1s;
     &:hover img {animation: .6s anime-beat-z infinite;}
 }
 .btn {border-radius: 100px;}
-
 chat {height: 100%;display: flex;position: absolute;right: 0;width: 100%;max-width: 1200px;background-color: white;
     ::-webkit-scrollbar {width: 3px;}
     .ico {width: 50px;height: 50px;line-height: 50px;}
@@ -25,13 +25,11 @@ chat {height: 100%;display: flex;position: absolute;right: 0;width: 100%;max-wid
         &:hover .ico-file:before {content: '\e74e';}
     }
 }
-
 chat-title {height: 50px;display: flex;align-items: center;border-bottom-width: 1px;position: relative;z-index: 1;
     h3 {font-size: 16px;flex: 1;padding: 0 10px;}
     span {padding: 0 10px;}
     input {flex: 1;min-width: 0;}
 }
-
 chat-cont {flex: 1;min-width: 0;display: flex;flex-direction: column;background-color: white;position: relative;z-index: 1;
     chat-message {flex: 1;border-bottom-width: 1px;overflow: auto;
         li {padding: 10px;position: relative;overflow: hidden;
@@ -50,14 +48,12 @@ chat-cont {flex: 1;min-width: 0;display: flex;flex-direction: column;background-
         }
     }
 }
-
 chat-tool {height: 50px;position: relative;
     & > a {float: left;position: relative;
         input[type="file"]{position: absolute;top: 0;left: 0;width: 100%;height: 100%;opacity: 0;}
     }
     chat-tip {position: absolute;bottom: 50px;left: 0;background-color: white;border-width: 1px 0;width: 100%;overflow: auto;padding: 10px;display: none;}
 }
-
 chat-attachments {display: flex;flex-wrap: wrap;gap: 10px;padding: 5px 15px;
     &[hidden] {display: none;}
     .att {display: inline-flex;align-items: center;gap: 6px;background: var(--eee);border-radius: 14px;padding: 10px;max-width: 220px;font-size: 13px;
@@ -73,8 +69,8 @@ chat-control {height: 130px;position: relative;overflow: hidden;display: flex;
     cite {color: white;padding: 10px;display: flex;flex-direction: column;gap: 10px;
         a {color: white;border-radius: 100%;}
         .ico-arrow-enter {background-color: var(--color);}
-        .ico-mic {background-color: var(--green);
-            &.record {background-color: var(--red);animation: anime-rotate 2s linear infinite;
+        .ico-mic {background-color: var(--red);
+            &.record {background-color: var(--green);animation: anime-rotate 2s linear infinite;
                 &::before {content: '\e73a';}
             }
         }

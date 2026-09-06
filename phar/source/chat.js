@@ -1,13 +1,11 @@
 let $ , $$
-// Wait for the UIGG framework (a separate ES module from the ui.gg CDN) to be ready
-// before touching $ / $$. Otherwise a module load-order race throws "Uigg is not defined"
-// and leaves the entire chat dead on first paint.
+// Hold init until the UIGG framework (ui.gg CDN) is ready.
 function whenUigg(cb) {
     if (window.Uigg && typeof window.Uigg.$ === 'function') { cb(); return }
     const t = setInterval(() => {
         if (window.Uigg && typeof window.Uigg.$ === 'function') { clearInterval(t); cb() }
     }, 20)
-    // Don't hang forever if the CDN is unreachable — surface a clear error instead.
+    // Fallback error if the CDN never loads.
     setTimeout(() => {
         if (!window.Uigg) {
             try { Uigg.alert('UI framework failed to load (ui.gg CDN unreachable).') }
@@ -18,9 +16,9 @@ function whenUigg(cb) {
 
 const enc = (s) => new TextEncoder().encode(s)
 const dec = (u8) => new TextDecoder().decode(u8)
-const MAX_FILE = 48 * 1024 * 1024  // leave room for per-chunk AES-GCM framing and metadata
+const MAX_FILE = 48 * 1024 * 1024  // AES-GCM framing + metadata headroom
 const MAX_TEXT = 96 * 1024
-const MAX_VOICE_MS = 3 * 60 * 1000  // hard cap so a stuck mic can't record forever; tune freely
+const MAX_VOICE_MS = 3 * 60 * 1000  // hard cap on a stuck mic
 const FILE_MAGIC = new Uint8Array([0x42, 0x46, 0x31, 0x01])
 const POLL_PAGE = 40
 const POLL_IDLE = 3000
@@ -34,8 +32,7 @@ let displayName = ''
 let since = 0
 let dead = false
 let idle = 0
-// Optimistic UI bookkeeping: we render our own messages locally before the round trip
-// finishes, so the copy poll() echoes back must be recognised and skipped.
+// Skip our own optimistic messages echoed back by poll().
 const seenMid = new Set()
 function markSent(mid) {
     seenMid.add(mid)
@@ -75,12 +72,10 @@ const exitBtn = $('chat-title .ico-arrow-out')
 const attachBox = $('chat-attachments')
 const pendingFiles = []
 const objectUrls = new Set()
-// The 24-char woven token (room + secret interleaved) currently in use.
+// Current 24-char woven token (room+secret).
 let currentToken = ''
 
-// ---- stable device identity (persisted in localStorage) ----
-// System-assigned nickname: one uppercase letter + three digits, e.g. A123.
-// Persisted locally so the same device keeps one handle across all rooms.
+// Stable per-device nickname (persisted in localStorage).
 const CFG_KEY = 'bubble:config'
 const NICK_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 function genRandomNick() {
@@ -101,10 +96,7 @@ function getDeviceNick() {
     saveConfig(cfg)
     return cfg.name
 }
-// ---- woven token: room(12) + secret(12) interleaved into 24 chars ----
-// Layout: room[0:4] secret[0:4] room[4:8] secret[4:8] room[8:12] secret[8:12]
-// The token lives ONLY in the URL fragment (#), never sent to the server, never
-// logged. Sharing the link = sharing the key; that is by design, not a leak.
+// Woven token = room(12) + secret(12) interleaved; lives only in the URL #fragment.
 const TOKEN_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 function randStr(n) {
     const out = new Array(n)
@@ -129,8 +121,6 @@ function parseToken(tok) {
 function shareUrl(tok) {
     return location.origin + location.pathname + '#' + tok
 }
-// One-tap copy of the full invite link. Room + key both live in the # fragment,
-// so the link is self-contained and the server never sees either.
 if (copyBtn) copyBtn.addEventListener('click', async () => {
     if (!currentToken) return
     const url = shareUrl(currentToken)
@@ -211,8 +201,7 @@ async function decryptFileResponse(response) {
     }
     const head = await take(FILE_MAGIC.length)
     if (!head.every((v, i) => v === FILE_MAGIC[i])) {
-        // Legacy attachment: the whole response is one AES-GCM record. Preserve
-        // compatibility by buffering only this old format.
+        // Legacy: whole response is one AES-GCM record.
         const rest = []
         if (head.length) rest.push(head)
         if (pending.length) { rest.push(pending); pending = new Uint8Array(0) }
@@ -269,8 +258,7 @@ async function api(body) {
     return r.json()
 }
 async function apiRaw(query, bytes) {
-    // Raw-binary transport: metadata rides in the query string, ciphertext rides in the
-    // body verbatim. No base64 inflation, and nothing ever lands in the room file.
+    // Raw-binary upload: meta in query, ciphertext in body; nothing in the room file.
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), 60000)
     let r
@@ -355,8 +343,7 @@ function renderBlob(aside, meta, blob) {
         audio.src = url
         audio.controls = true
         audio.addEventListener('loadeddata', scroll)
-        // Some codecs can't be decoded on this device (e.g. Safari receiving webm/opus
-        // from a Chromium sender). Never leave a broken player — fall back to a download.
+        // Unsupported codec -> fall back to a download link.
         audio.addEventListener('error', () => {
             const a = document.createElement('a')
             a.className = 'file-btn'
@@ -401,7 +388,7 @@ async function deliver(msg) {
         sys('One message could not be decrypted (password mismatch)')
         return
     }
-    // Already shown locally — do not render the echo a second time.
+    // Skip our own echoed message.
     if (env.mid && seenMid.has(env.mid)) return
     if (env.k === 'text') {
         renderText(bubble(env.cid === cid, env.name), env.v)
@@ -409,7 +396,7 @@ async function deliver(msg) {
         return
     }
     if (env.k === 'fmeta') {
-        // The room message is only a reference; the ciphertext lives in a blob.
+        // fmeta = reference to a blob; fetch the ciphertext.
         const aside = bubble(env.cid === cid, env.name)
         aside.textContent = 'Downloading…'
         try {
@@ -446,8 +433,7 @@ async function loop() {
                 await deliver(m)
                 since = Math.max(since, m.i)
             }
-            // History is paginated: keep pulling without pause, but yield the main
-            // thread between pages so a long backlog cannot freeze the UI.
+            // Paginated: yield between pages so a long backlog can't freeze the UI.
             if (r.more) {
                 await new Promise((res) => setTimeout(res, 0))
                 continue
@@ -476,6 +462,11 @@ function serializeEditor() {
             const attr = node.nodeName === 'S' ? (node.getAttribute('style') || '') : (node.getAttribute('src') || '')
             const m = attr.match(/emot\/(\d+)\.svg/)
             if (m) out.push('[[E' + m[1] + ']]')
+        }
+        // Unknown element (e.g. <p>/<span>) -> recover its text.
+        else if (node.nodeType === 1) {
+            const t = node.textContent
+            if (t) out.push(t)
         }
     })
     return out.join('')
@@ -542,8 +533,7 @@ async function sendFile(f) {
         new DataView(firstPrefix.buffer).setUint32(0, meta.length)
         firstPrefix.set(meta, 4)
         const probe = await api({ a: 'fbegin', room, cid, probe: '1', size: 0 })
-        // Leave headroom for the frame length, magic prefix, PHP request parsing,
-        // and any proxy-added request overhead.
+        // Headroom for framing + request overhead.
         const plainChunk = Math.max(16 * 1024, Math.min(512 * 1024, (probe.chunk | 0) - 8192 - 36))
         const totalPlain = firstPrefix.length + f.size
         const chunks = Math.ceil(totalPlain / plainChunk) || 1
@@ -552,8 +542,7 @@ async function sendFile(f) {
             return 4 + 12 + plainLen + 16
         }).reduce((a, b) => a + b, 0)
         await api({ a: 'fbegin', room, fid, cid, size: encryptedSize })
-        // Encrypt each plaintext chunk independently. Each raw upload frame is
-        // [uint32 ciphertext length][12-byte IV + ciphertext + 16-byte tag].
+        // Per-chunk AES-GCM; frame = [uint32 len][IV+ciphertext+tag].
         let plainOffset = 0
         for (let i = 0; i < chunks; i++) {
             const plainLen = Math.min(plainChunk, totalPlain - plainOffset)
@@ -580,29 +569,23 @@ async function sendFile(f) {
             await apiRaw({ a: 'fpart', room, fid, cid, seq: i }, upload)
         }
         await api({ a: 'fcommit', room, fid, cid })
-        // Announce only after the bytes are stored, so receivers never pull a partial blob.
+        // Announce only after the blob is fully stored.
         await post({ k: 'fmeta', fid, size: encryptedSize, mid })
-        // Render locally from the original file without another encryption/decryption pass.
+        // Render locally from the original file.
         await renderBlob(aside, { name: f.name, type: f.type }, f)
     } catch (e) {
         console.error('[chat] sendFile failed:', e)
         aside.textContent = 'Delivery status unknown'
     }
 }
-// ===== Voice recording: record -> encrypt -> send via the existing file pipeline =====
-// The recorded blob is handed to sendFile() as a normal File, so encryption, chunked
-// upload, download and playback all reuse the attachment plumbing. Zero new server
-// actions. Playback on the receive side is the native <audio> player (renderBlob's
-// audio branch). Cross-codec edge cases (e.g. Safari receiving webm/opus) are handled
-// by a download fallback in renderBlob().
-let rec = null          // active MediaRecorder
-let recChunks = []      // encoded chunks collected during recording
-let recStream = null    // getUserMedia stream, so we can release the mic on stop
+// Voice memo: record -> sendFile() (reuses the attachment pipeline).
+let rec = null          // recorder
+let recChunks = []      // chunks
+let recStream = null    // mic stream
 let recTimer = null     // safety auto-stop
-let recEl = null        // the mic button element, to toggle its class
+let recEl = null        // mic button
 function pickAudioMime() {
-    // Prefer the smallest universally-playable codec per browser. Chromium/Firefox
-    // record webm/opus; Safari only records mp4/AAC.
+    // webm/opus for Chromium/Firefox, mp4/AAC for Safari.
     const cands = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4;codecs=aac', 'audio/mp4', 'audio/aac']
     if (typeof MediaRecorder === 'undefined') return ''
     for (const c of cands) if (MediaRecorder.isTypeSupported(c)) return c
@@ -610,7 +593,7 @@ function pickAudioMime() {
 }
 async function toggleRecord() {
     if (dead || !room) return
-    // Second click: stop recording (the 'stop' event does the send).
+    // Second click stops (the stop event sends).
     if (rec) { try { rec.stop() } catch {} return }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         Uigg.alert('This device/browser does not support audio recording')
@@ -642,7 +625,7 @@ async function toggleRecord() {
     recorder.addEventListener('dataavailable', (e) => { if (e.data && e.data.size) recChunks.push(e.data) })
     recorder.addEventListener('stop', onRecStop)
     recorder.start()
-    // Safety net: auto-stop at the hard cap so a forgotten tab can't record forever.
+    // Auto-stop at the hard cap.
     recTimer = setTimeout(() => { try { rec && rec.stop() } catch {} }, MAX_VOICE_MS)
 }
 async function onRecStop() {
@@ -674,9 +657,7 @@ function sessionDestroyed(title, body) {
 async function exitRoom() {
     dead = true
     sfx.end()
-    // Tell the server we're leaving so the online count drops immediately instead of
-    // lingering for the full PEER_TIMEOUT heartbeat window (180s). Best-effort: if the
-    // request fails the next sweep still reclaims the room.
+    // Best-effort leave so the online count drops at once.
     try { await api({ a: 'leave', room, cid }) } catch {}
     cid = ''
     if (logoEl) logoEl.removeAttribute('hide')
@@ -691,7 +672,7 @@ async function exitRoom() {
     seenMid.clear()
     currentToken = ''
     chatTitle.textContent = ''
-    // drop the #token so a refresh won't silently re-enter the room
+    // drop #token so a refresh won't re-enter
     history.replaceState(null, '', location.pathname)
 }
 async function startChat() {
@@ -726,7 +707,7 @@ async function enterWithToken(tok) {
 }
 async function createRoom() {
     const { token } = makeToken()
-    // reflect the token in the address bar so the link can be copied directly
+    // put token in the address bar
     history.replaceState(null, '', '#' + token)
     const ok = await enterWithToken(token)
     if (ok) {
@@ -740,22 +721,17 @@ if (logoEl) logoEl.addEventListener('click', (e) => {
     e.preventDefault()
     createRoom()
 })
-// Enter (or switch to) a room from the #token in the URL. Runs both on first
-// paint and when the user pastes a room link into an already-open tab. In the
-// latter case the browser only changes the hash and does NOT reload, so we also
-// listen for hashchange. createRoom/exitRoom call history.replaceState, which
-// never fires hashchange, so this can't loop with those paths.
+// Enter/switch room from the URL #token; also handles hashchange on paste.
 async function handleHashChange() {
     const tok = (location.hash || '').replace(/^#/, '').trim()
     if (!tok || !parseToken(tok)) {
-        // Hash cleared while we're in a room -> leave it.
+        // hash cleared -> leave room
         if (!tok && room) exitRoom()
         return
     }
     if (tok === currentToken) return
     if (room) {
-        // Switch rooms: drop the current session quietly. Don't touch the URL
-        // (the pasted #token stays put) and don't play the end sound.
+        // Quietly drop current session (keep pasted #token, no end sound).
         dead = true
         try { await api({ a: 'leave', room, cid }) } catch {}
         cid = ''
@@ -776,7 +752,7 @@ async function handleHashChange() {
 handleHashChange()
 window.addEventListener('hashchange', handleHashChange)
 sendBtn.addEventListener('click', () => send())
-// Voice memo: tap to record (button turns red + spins), tap again to stop & send.
+// Tap to record, tap again to send.
 const micBtn = document.querySelector('.ico-mic')
 if (micBtn) micBtn.addEventListener('click', () => toggleRecord())
 chatControl.addEventListener('keydown', (e) => {
@@ -796,14 +772,48 @@ fileInput.addEventListener('change', () => {
     pendingFiles.push(f)
     renderAttachments()
 })
-// Paste a screenshot (or any image) from the clipboard as an encrypted attachment.
-// contenteditable would otherwise inline the image as base64 and serializeEditor()
-// silently drops it — so we intercept the paste, pull the image File out, and route
-// it through the same sendFile() pipeline as a picked file.
+// Normalize paste to plain text at the caret: fixes focus loss + dropped text on submit.
+function insertPlainText(text) {
+    if (!text) return
+    const sel = window.getSelection()
+    let range
+    if (sel && sel.rangeCount > 0) {
+        const r = sel.getRangeAt(0)
+        if (chatControl.contains(r.commonAncestorContainer)) range = r
+    }
+    if (!range && savedRange && chatControl.contains(savedRange.commonAncestorContainer)) {
+        range = savedRange.cloneRange()
+    }
+    if (!range) {
+        range = document.createRange()
+        range.selectNodeContents(chatControl)
+        range.collapse(false)
+    }
+    range.deleteContents()
+    const nodes = []
+    text.split('\n').forEach((line, i) => {
+        if (i > 0) nodes.push(document.createElement('br'))
+        nodes.push(document.createTextNode(line))
+    })
+    nodes.forEach((n) => range.insertNode(n))
+    const last = nodes[nodes.length - 1]
+    range.setStartAfter(last)
+    range.collapse(true)
+    sel.removeAllRanges()
+    sel.addRange(range)
+    savedRange = range.cloneRange()
+    chatControl.focus()
+}
 chatControl.addEventListener('paste', (e) => {
     if (!room) return
     const cd = e.clipboardData || window.clipboardData
-    if (!cd || !cd.items) return
+    if (!cd || !cd.items) {
+        // Legacy path: best-effort plain text.
+        const t = cd ? cd.getData('text/plain') : ''
+        if (t) { e.preventDefault(); insertPlainText(t) }
+        return
+    }
+    // Image -> attachment pipeline.
     let added = false
     for (const it of cd.items) {
         if (it.kind === 'file' && it.type && it.type.startsWith('image/')) {
@@ -821,6 +831,13 @@ chatControl.addEventListener('paste', (e) => {
     if (added) {
         e.preventDefault()
         renderAttachments()
+        return
+    }
+    // Plain text -> insert at caret.
+    const text = cd.getData('text/plain')
+    if (text) {
+        e.preventDefault()
+        insertPlainText(text)
     }
 })
 clearBtn.addEventListener('click', async () => {
@@ -853,7 +870,7 @@ if (burnBtn) burnBtn.addEventListener('click', async () => {
     }
 })
 
-// ===== UI extras: emot panel / image lightbox / room list =====
+// Emot panel / lightbox / room list
 $$('chat-cont,chat-tip').forEach(el => el.classList.add('anime-fade-in'))
 const chatCont = $('chat-cont')
 const chatNew = () => scroll()
@@ -889,7 +906,7 @@ function insertEmot(srcImg) {
     img.className = 'emot'
     const src = srcImg.getAttribute('src')
     if (src) img.src = src
-    img.setAttribute('contenteditable', 'false') // Firefox: keep caret outside the empty inline tag
+    img.setAttribute('contenteditable', 'false') // Firefox: keep caret outside
     if (savedRange && chatControl.contains(savedRange.commonAncestorContainer)) {
         savedRange.collapse(true)
         savedRange.insertNode(img)
@@ -1000,11 +1017,7 @@ $$('chat-list li').forEach(li => {
     })
 })
 
-// Best-effort "I'm leaving" ping when the tab is closed or navigated away. A plain
-// fetch inside exitRoom() is killed by the browser during unload, so the server never
-// learns we left and the room + json.lock linger for the full 180s heartbeat window —
-// or forever, if nobody else ever hits the server. sendBeacon survives unload; a
-// keepalive fetch is the fallback. This is what keeps json.lock from piling up after use.
+// Unload ping via sendBeacon (fallback: keepalive fetch) so the room is reclaimed.
 function beaconLeave() {
     if (!room || !cid || dead) return
     const body = JSON.stringify({ a: 'leave', room, cid })

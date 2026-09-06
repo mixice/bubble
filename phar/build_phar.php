@@ -1,6 +1,4 @@
 <?php
-// Build bubble.phar from the phar/ directory.
-// Usage: php -d phar.readonly=0 build_phar.php
 $pharFile = __DIR__ . '/bubble.phar';
 if (file_exists($pharFile)) {
     unlink($pharFile);
@@ -9,7 +7,6 @@ if (file_exists($pharFile)) {
 $phar = new Phar($pharFile, 0, 'bubble.phar');
 $phar->startBuffering();
 
-// Map archive-internal name => source file on disk.
 $map = [
     'index.html' => 'source/index.html',
     'app.php'    => 'source/app.php',
@@ -36,7 +33,6 @@ if ($stub === false) {
     fwrite(STDERR, "missing stub: $stubPath\n");
     exit(1);
 }
-// Make sure the stub terminates EXACTLY with __HALT_COMPILER(); and nothing after it.
 $stub = rtrim($stub, "\r\n");
 if (substr($stub, -19) !== '__HALT_COMPILER();') {
     $stub .= "\n__HALT_COMPILER();";

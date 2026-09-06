@@ -1,29 +1,17 @@
 <?php
 declare(strict_types=1);
 
-// Rooms created by the old architecture inlined base64 file chunks, so a busy room's
-// JSON could grow past 50 MB. Decoding that on every poll blew past the default 128M
-// limit and crashed the whole request (which the client saw as a frozen, dead chat).
-// Give ourselves headroom to decode + compact those legacy rooms on first access.
+// Legacy rooms inlined base64 chunks and could exceed 128M; give headroom.
 @ini_set('memory_limit', '1024M');
 
-/**
- * api.php — zero-dependency relay for eph-chat (PHP edition)
- *
- * Ground rules, do not break them:
- *   1. No extensions, no composer, no database. Rooms are JSON files under DATA_DIR.
- *   2. Payloads are opaque base64 strings. This file never parses or decrypts them.
- *   3. The password never reaches the server. Only the room name is sent, and it
- *      is only used as a bucket key — content stays unreadable without the password.
- *   4. A room is destroyed when no peer has sent a heartbeat within PEER_TIMEOUT.
- *      Clearing wipes messages for everyone in the room; it does NOT evict peers.
- *   5. Nothing is logged.
- */
+// Zero-dependency relay. Rules:
+//  - no ext/composer/db; rooms are JSON files under DATA_DIR
+//  - payloads are opaque base64; this file never decrypts them
+//  - password never reaches the server (only the room name is a key)
+//  - a room dies when no peer heartbeats within PEER_TIMEOUT
+//  - nothing is logged
 
-// Resolve a writable real directory for room storage:
-//   - web server runs the .phar directly  -> SCRIPT_FILENAME is the real .phar path
-//   - bundled phar context                -> Phar::running() gives the real path
-//   - fallback                            -> __DIR__ (read-only inside a phar)
+// Resolve a writable base dir for rooms (phar-exec vs bundled vs fallback).
 $__bubbleBase = null;
 $__sf = $_SERVER['SCRIPT_FILENAME'] ?? '';
 if (strtolower(substr($__sf, -5)) === '.phar') {
@@ -42,8 +30,7 @@ define('DATA_DIR',      $__bubbleBase . '/rooms');
 define('PEER_TIMEOUT',  180);       // seconds without a heartbeat before a peer is considered gone
 define('BURNED_TTL',    30);        // burn tombstones auto-delete ~30s after write so rooms can be reused quickly
 define('PEER_TOUCH_INTERVAL', 20);  // do not rewrite the room file for every poll
-// Per-room ring buffer of message references. Attachments no longer live in the room
-// file — only a small reference per file — so this caps chat turns, not raw bytes.
+// Per-room ring buffer of message refs; attachments live outside the room file.
 define('MAX_MSGS',      500);
 define('MAX_PAYLOAD',   262144);    // 256 KB per JSON message (base64 ciphertext)
 define('MAX_CHUNK',     1048576);   // 1 MB per raw attachment chunk
@@ -56,8 +43,7 @@ define('MAX_BLOB',       52428800); // 50 MB hard cap per attachment
 define('MAX_ROOM_BLOB_BYTES', 1073741824); // 1 GiB of committed + in-flight blobs per room
 define('MAX_ROOM_FILES', 100);      // committed + in-flight attachments per room
 define('UPLOAD_TTL',      21600);   // abandoned uploads are reclaimed after 6h
-// Room self-compaction: keep the JSON small so every poll stays cheap and never
-// exhausts memory. See compact_room() below.
+// Compact oversized rooms so polls stay cheap (see compact_room()).
 define('COMPACT_CAP',    4 * 1048576);   // soft cap; above this we prune legacy leftovers
 define('HARD_CAP',       16 * 1048576);  // only shed legit (non-legacy) messages past this
 define('LEGACY_PAYLOAD', 256 * 1024);     // current clients are bounded below this; larger
@@ -69,7 +55,6 @@ header('Referrer-Policy: no-referrer');
 header('X-Robots-Tag: noindex, nofollow, noarchive, nosnippet');
 header('X-Content-Type-Options: nosniff');
 
-/** @return never */
 function out(array $payload, int $code = 200): void
 {
     http_response_code($code);
@@ -77,9 +62,6 @@ function out(array $payload, int $code = 200): void
     exit;
 }
 
-/**
- * Parse a php.ini size string ("2M", "512K", "1G", "1024") into bytes.
- */
 function php_bytes(string $v): int
 {
     $v = trim($v);
@@ -96,7 +78,7 @@ function php_bytes(string $v): int
 
 function room_path(string $room): string
 {
-    // Bucket key is a hash, so a hostile room name can never touch the filesystem.
+    // Hash the room name so a hostile name can't escape the dir.
     return DATA_DIR . '/' . hash('sha256', $room) . '.json';
 }
 
@@ -107,8 +89,7 @@ function blob_dir(string $room): string
 
 function blob_path(string $room, string $fid): string
 {
-    // Require the complete identifier; silently stripping characters could make
-    // two different attacker-supplied ids address the same file.
+    // Require the full hex id so two ids can't alias to one file.
     if (!preg_match('/^[a-f0-9]{16,64}$/i', $fid)) {
         return '';
     }
@@ -182,18 +163,7 @@ function purge_dir(string $dir): void
     @rmdir($dir);
 }
 
-/**
- * Keep the room file small. Messages now carry only tiny envelopes — a few hundred
- * bytes of text, or a reference to an external blob — so a healthy room is well under
- * a megabyte. Rooms from the old architecture inlined base64 file chunks (each payload
- * up to ~1 MB), ballooning the JSON and making every poll exhaust PHP memory.
- *
- * Anything over LEGACY_PAYLOAD can only be such a leftover: the current client cannot
- * decrypt it (different envelope), so it is safe to drop. We shed the OLDEST legacy
- * messages first, ring-buffer style, until under the soft cap. Only if the room is
- * STILL oversized after that — purely from very long texts — do we drop the oldest
- * messages regardless, which is acceptable ring-buffer behaviour.
- */
+// Shed oversized/legacy messages so the room JSON stays small.
 function compact_room(array $data): array
 {
     $msgs = isset($data['msgs']) && is_array($data['msgs']) ? array_values($data['msgs']) : [];
@@ -206,7 +176,7 @@ function compact_room(array $data): array
         return $data;
     }
 
-    // Pass 1: drop the oldest legacy (oversized) messages until under the soft cap.
+    // Pass 1: drop oldest legacy messages until under the soft cap.
     while ($size > COMPACT_CAP) {
         $dropped = false;
         foreach ($msgs as $k => $m) {
@@ -215,16 +185,16 @@ function compact_room(array $data): array
                 $size -= ($len + 48);
                 unset($msgs[$k]);
                 $dropped = true;
-                break; // re-scan from the front for the next oldest
+                break; // re-scan for next oldest
             }
         }
         if (!$dropped) {
-            break; // no legacy messages left to prune
+            break; // nothing legacy left
         }
     }
     $msgs = array_values($msgs);
 
-    // Pass 2: still too big? shed the oldest messages regardless (ring buffer).
+    // Pass 2: still too big -> drop oldest (ring buffer).
     while ($size > HARD_CAP && count($msgs) > 0) {
         $m = array_shift($msgs);
         $size -= (strlen(is_array($m) ? (string) ($m['p'] ?? '') : '') + 48);
@@ -234,10 +204,7 @@ function compact_room(array $data): array
     return $data;
 }
 
-/**
- * Reclaim attachment blobs: expired ones, plus any directory whose room is gone.
- * fetch() refreshes mtime, so blobs people still download are never reaped.
- */
+// Reclaim expired blobs and blobs whose room is gone (fetch() refreshes mtime).
 function sweep_blobs(): void
 {
     if (!is_dir(DATA_DIR)) {
@@ -257,8 +224,7 @@ function sweep_blobs(): void
                 if (is_resource($lfp)) fclose($lfp);
                 continue;
             }
-            // The room may have been burned between the initial is_file() check
-            // and lock acquisition. Re-evaluate before touching its attachments.
+            // Room may have been burned before we took the lock; re-check.
             if (!is_file($roomFile)) {
                 @flock($lfp, LOCK_UN);
                 fclose($lfp);
@@ -282,18 +248,9 @@ function sweep_blobs(): void
     }
 }
 
-/**
- * Open a room under an exclusive lock, hand it to $fn, write it back.
- * If $fn sets $data to null the room file is deleted.
- *
- * $cid is the caller's peer id; it is (re)stamped as "alive" on every request.
- * Peers whose last heartbeat is older than PEER_TIMEOUT are dropped first, so a
- * room with zero live peers is purged (after the grace window) instead of lingering.
- *
- * @param callable(array<string,mixed>):mixed $fn
- * @param bool $burned Mark a deliberately destroyed room so stale requests cannot recreate it.
- * @return array{0:array<string,mixed>|null,1:mixed}
- */
+// Run $fn under an exclusive room lock, then write back.
+// $cid is re-stamped alive on each call; peers older than PEER_TIMEOUT are dropped first.
+// $burned marks a deliberately destroyed room (stale creates can't recreate it).
 function transact(string $room, bool $create, ?string $cid, callable $fn, bool $burned = false): array
 {
     if (!is_dir(DATA_DIR) && !@mkdir(DATA_DIR, 0700, true) && !is_dir(DATA_DIR)) {
@@ -302,9 +259,7 @@ function transact(string $room, bool $create, ?string $cid, callable $fn, bool $
 
     $path  = room_path($room);
     $lockp = $path . '.lock';
-    // Use a SEPARATE lock file (not the room file) so we can freely rename()/unlink()
-    // the room file while holding the lock — a direct lock on the room file would block
-    // unlink() on Windows (open handle) and is fragile.
+    // Separate lock file so we can rename/unlink the room file while holding it (Windows-safe).
     $lfp = @fopen($lockp, 'c+');
     if ($lfp === false) {
         out(['error' => 'storage unavailable'], 500);
@@ -325,8 +280,7 @@ function transact(string $room, bool $create, ?string $cid, callable $fn, bool $
     }
 
     if (!$create && !is_file($path)) {
-        // Room file already gone (left / burned / expired). Close before unlinking so
-        // the lock does not survive a late poll after the room was destroyed.
+        // Room already gone -> release lock and bail.
         @flock($lfp, LOCK_UN);
         fclose($lfp);
         @unlink($lockp);
@@ -384,17 +338,14 @@ function transact(string $room, bool $create, ?string $cid, callable $fn, bool $
         return [null, null];
     }
 
-    // Shrink oversized rooms (typically legacy inline-blob leftovers) so polls stay
-    // cheap and never exhaust PHP memory. Must run BEFORE $fn so poll returns the
-    // already-trimmed message set instead of a multi-megabyte slab of dead weight.
+    // Compact BEFORE $fn so poll returns the trimmed set.
     $data = compact_room($data);
 
     $result = $fn($data);
 
     if ($data === null) {
         if ($burned) {
-            // Create the tombstone while the original lock is still linked. Any
-            // stale create request that acquires the lock afterwards sees it first.
+            // Create the tombstone while the original lock is still linked.
             @file_put_contents(burned_path($room), (string) time(), LOCK_EX);
         }
         @unlink($path);
@@ -409,26 +360,19 @@ function transact(string $room, bool $create, ?string $cid, callable $fn, bool $
         $data['msgs'] = array_slice($data['msgs'], -MAX_MSGS);
     }
     $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-    // NEVER persist a failed encoding. json_encode() returns false (cast to "") when
-    // the room outgrows available memory; writing that blanks the file, and the next
-    // read rebuilds the room from scratch with seq = 0 — which every client renders as
-    // "chat history has been cleared". Keep the previous file and report the failure.
+    // Never persist a failed encode (json_encode can return "" on OOM) — keep the old file.
     if (!is_string($json) || $json === '') {
         @flock($lfp, LOCK_UN);
         fclose($lfp);
         out(['error' => 'storage encode failed'], 500);
     }
-    // A heartbeat-only poll still needs to inspect the room under the lock, but it
-    // should not rewrite identical JSON every few seconds. This is the main guard
-    // against write amplification in busy rooms.
+    // Skip rewriting identical JSON to avoid write amplification on heartbeat polls.
     if (is_string($raw) && hash_equals($raw, $json)) {
         @flock($lfp, LOCK_UN);
         fclose($lfp);
         return [$data, $result];
     }
-    // Atomic write: stage to a temp file, then rename() into place. On POSIX the
-    // rename is atomic (readers see old or new, never half); on Windows rename() won't
-    // overwrite, so we fall back to unlink()+rename() below.
+    // Atomic write via temp file + rename (unlink+rename fallback on Windows).
     $tmp = $path . '.' . getmypid() . '.' . mt_rand(1, 9999999) . '.tmp';
     $tf  = @fopen($tmp, 'w');
     if ($tf === false || @fwrite($tf, $json) === false) {
@@ -455,14 +399,7 @@ function transact(string $room, bool $create, ?string $cid, callable $fn, bool $
     return [$data, $result];
 }
 
-/**
- * Remove rooms that have zero live peers.
- *
- * Throttled to at most one pass per SWEEP_INTERVAL: a full sweep globs every room and
- * reads it under the room lock, which is far too expensive on every single request
- * once a room holds tens of megabytes of file chunks. The delay only shifts room
- * reclamation by SWEEP_INTERVAL past PEER_TIMEOUT, which is harmless.
- */
+// Drop rooms with zero live peers; throttled to one pass per SWEEP_INTERVAL.
 function sweep_expired(): void
 {
     if (!is_dir(DATA_DIR)) {
@@ -475,7 +412,7 @@ function sweep_expired(): void
     if ($last > 0 && $now - $last < SWEEP_INTERVAL) {
         return;
     }
-    // Stamp before scanning so concurrent requests do not all pile into one sweep.
+    // Stamp first so concurrent requests don't all sweep.
     @file_put_contents($stamp, (string) $now, LOCK_EX);
 
     sweep_blobs();
@@ -484,8 +421,7 @@ function sweep_expired(): void
     $glob = glob(DATA_DIR . '/*.json');
     foreach ($glob === false ? [] : $glob as $file) {
         $lockp = $file . '.lock';
-        // Exclusive lock on the same file transact() uses. The lock is held through
-        // the liveness check and deletion so a heartbeat cannot race the unlink.
+        // Hold transact()'s lock through the liveness check + delete to avoid races.
         $lfp = @fopen($lockp, 'c+');
         if ($lfp === false) {
             continue;
@@ -498,9 +434,7 @@ function sweep_expired(): void
 
         $data = ($raw === false || $raw === '') ? null : json_decode($raw, true);
         if (!is_array($data)) {
-            // Unreadable snapshot (a mid-write race, or genuinely corrupt). NEVER
-            // unlink on a parse failure — a concurrent writer may simply be in
-            // flight. Re-evaluate on a later request.
+            // Don't delete on a parse failure (a writer may be mid-flight); retry later.
             @flock($lfp, LOCK_UN);
             fclose($lfp);
             continue;
@@ -529,11 +463,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
     out(['error' => 'POST only'], 405);
 }
 
-// Two request flavours:
-//   * JSON API   — the action lives in the JSON body (default).
-//   * raw binary — the action lives in the query string and the body is opaque
-//                  ciphertext bytes. That is how attachments travel now: base64-encoding
-//                  them into the room JSON is what blew up PHP's memory limit before.
+// Two flavours: JSON API (action in body) or raw binary (action in query, ciphertext in body).
 $action  = (string) ($_GET['a'] ?? '');
 $contentLength = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
 if ($action === 'fpart' && $contentLength > MAX_CHUNK) {
@@ -581,9 +511,7 @@ switch ($action) {
         if ($data === null) {
             out(['gone' => true], 410);
         }
-        // Max single-request body = min(php post_max_size, server MAX_PAYLOAD).
-        // The client shrinks its chunk below this so no block exceeds the limit.
-        // If nginx client_max_body_size is stricter, ops must raise it to match.
+        // Cap body at min(post_max_size, MAX_PAYLOAD); client shrinks chunks below it.
         $maxBody = min(php_bytes((string) ini_get('post_max_size')), MAX_PAYLOAD);
         out([
             'ok'     => true,
@@ -630,8 +558,7 @@ switch ($action) {
         $since = (int) ($body['since'] ?? 0);
         $limit = (int) ($body['limit'] ?? 0);
         $cid   = (string) ($body['cid'] ?? '');
-        // Bounded page. Dumping an entire multi-megabyte room in one response is what
-        // made rejoining a busy room hang for ages with a frozen UI.
+        // Bounded page so rejoining a big room doesn't freeze the UI.
         if ($limit <= 0 || $limit > POLL_PAGE) {
             $limit = POLL_PAGE;
         }
@@ -661,9 +588,7 @@ switch ($action) {
         ]);
 
     case 'leave':
-        // A peer is leaving: drop only this cid from the presence set. We pass cid=null
-        // so transact() does NOT re-stamp us, then remove ourselves in the callback.
-        // If nobody else remains, $data is nulled to purge the room immediately.
+        // Peer leaving: drop this cid; purge the room if last one out.
         $cid = (string) ($body['cid'] ?? '');
         if (!valid_cid($cid)) {
             out(['error' => 'bad cid'], 400);
@@ -677,8 +602,7 @@ switch ($action) {
         out(['ok' => true]);
 
     case 'clear':
-        // Wipe messages for the whole room (every online peer sees an empty room on next poll).
-        // Peers are kept so the room stays alive while someone is still watching.
+        // Wipe messages for everyone; keep peers so the room stays alive.
         $cid = (string) ($body['cid'] ?? '');
         if (!valid_cid($cid)) {
             out(['error' => 'bad cid'], 400);
@@ -688,8 +612,7 @@ switch ($action) {
             $data['msgs']  = [];
             $data['uploads'] = [];
             $data['blobs'] = [];
-            // Hold the room lock while purging files so an in-flight fpart cannot
-            // append data after a clear operation has completed.
+            // Hold the lock while purging blobs so an in-flight upload can't append.
             purge_dir(blob_dir($room));
         });
         if ($data === null) {
@@ -698,8 +621,7 @@ switch ($action) {
         out(['ok' => true]);
 
     case 'fbegin':
-        // Reserve a slot for an encrypted attachment: bytes stream into a standalone
-        // blob, the room JSON only ever carries a tiny reference message.
+        // Reserve an attachment slot; bytes stream to a standalone blob, JSON holds only a ref.
         $fid  = (string) ($body['fid'] ?? '');
         $cid  = (string) ($body['cid'] ?? '');
         $size = (int) ($body['size'] ?? 0);
@@ -730,7 +652,7 @@ switch ($action) {
             if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
                 return ['error' => 'storage unavailable'];
             }
-            // 'wb' truncates, so retrying with the same fid starts from a clean slate.
+            // 'wb' truncates, so a retry starts clean.
             $fp = @fopen($path, 'wb');
             if ($fp === false) {
                 return ['error' => 'storage unavailable'];
@@ -759,8 +681,7 @@ switch ($action) {
         ]);
 
     case 'fpart':
-        // Body is raw ciphertext: append it verbatim. No base64, no JSON envelope,
-        // and crucially nothing lands in the room file.
+        // Raw ciphertext body: append verbatim; nothing lands in the room file.
         $fid  = (string) ($body['fid'] ?? '');
         $cid  = (string) ($body['cid'] ?? '');
         $seq  = (int) ($body['seq'] ?? -1);
@@ -873,15 +794,14 @@ switch ($action) {
             out(['error' => 'bad request'], 400);
         }
         [$data, $info] = transact($room, false, $cid, function (array &$data) use ($fid, $path, $cid): array {
-            // Older rooms predate the blob manifest. Keep their already-written
-            // attachments readable while new uploads remain manifest-controlled.
+            // Pre-manifest rooms: keep their written blobs readable.
             if (!is_file($path) || (isset($data['blobs'][$fid]) === false && isset($data['uploads'][$fid]))) {
                 return ['error' => 'not found'];
             }
             if (!isset($data['blobs'][$fid])) {
                 $data['blobs'][$fid] = ['cid' => '', 'size' => (int) @filesize($path), 'updated' => time()];
             }
-            // Refresh mtime so a blob people are still pulling is never reaped.
+            // Refresh mtime so active blobs aren't reaped.
             @touch($path);
             return ['ok' => true, 'size' => (int) @filesize($path)];
         });
@@ -897,10 +817,7 @@ switch ($action) {
         exit;
 
     case 'burn':
-        // Destroy the whole room. Route through transact() so we reuse the SAME
-        // purge path that deletes the room JSON AND its .lock AND the blob dir —
-        // the old standalone unlink left an orphan .lock on disk forever. Passing
-        // cid=null avoids re-stamping a presence entry we're about to erase.
+        // Destroy the room via transact() (reuses the same purge path); cid=null avoids re-stamping.
         transact($room, false, null, function (array &$data): void {
             $data = null; // unconditional purge regardless of who else is in the room
         }, true);
