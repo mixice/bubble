@@ -19,7 +19,7 @@ chat {height: 100%;display: flex;position: absolute;right: 0;width: 100%;max-wid
         img {max-width: 200px;cursor: pointer;min-width: 50px;min-height: 50px;}
         video {max-width: 300px;}
     }
-    a[download] {display: inline-flex;align-items: center;background-color: var(--orange);text-decoration: none;border-radius: 5px;padding-right: 15px;max-width: 220px;
+    a[download] {display: inline-flex;align-items: center;background-color: var(--orange);text-decoration: none;border-radius: 5px;padding-right: 15px;max-width: 220px;height: 50px;line-height: 50px;
         .ico-file {flex: none;}
         span {overflow: hidden;text-overflow: ellipsis;white-space: nowrap;}
         &:hover .ico-file:before {content: '\e74e';}
@@ -29,6 +29,7 @@ chat-title {height: 50px;display: flex;align-items: center;border-bottom-width: 
     h3 {font-size: 16px;flex: 1;padding: 0 10px;}
     span {padding: 0 10px;}
     input {flex: 1;min-width: 0;}
+    cite {padding: 0 20px;color: var(--999);}
 }
 chat-cont {flex: 1;min-width: 0;display: flex;flex-direction: column;background-color: white;position: relative;z-index: 1;
     chat-message {flex: 1;border-bottom-width: 1px;overflow: auto;

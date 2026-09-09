@@ -34,6 +34,9 @@ let dead = false
 let idle = 0
 // Skip our own optimistic messages echoed back by poll().
 const seenMid = new Set()
+// Deduplicate messages by their server sequence index `i`, so a manual history
+// pull never re-renders messages already shown live.
+const seenI = new Set()
 function markSent(mid) {
     seenMid.add(mid)
     if (seenMid.size > 1000) {
@@ -278,14 +281,27 @@ async function apiRaw(query, bytes) {
     if (!r.ok) throw new Error('http ' + r.status)
     return r
 }
+let stickBottom = true
 function nearBottom() {
     return chatMsg.scrollHeight - chatMsg.scrollTop - chatMsg.clientHeight < 80
 }
+// Force scroll to bottom, but only while we're "stuck" to the bottom
+// (i.e. the user hasn't scrolled up to read history). Async height changes
+// such as an image/video finishing load keep us pinned via this flag.
 function scroll() {
-    if (!nearBottom()) return
+    if (!stickBottom) return
     requestAnimationFrame(() => { chatMsg.scrollTop = chatMsg.scrollHeight })
 }
-function bubble(mine, who) {
+// Called when new content is appended: stick to the bottom if we were already
+// there, then scroll. This survives later height growth from media loading.
+function bump() {
+    if (nearBottom()) stickBottom = true
+    scroll()
+}
+// A manual scroll away from the bottom releases the stick.
+chatMsg.addEventListener('scroll', () => { if (!nearBottom()) stickBottom = false })
+// Build a message bubble's DOM (li + aside) WITHOUT inserting it.
+function makeBubble(mine, who) {
     const li = document.createElement('li')
     if (mine) li.className = 'mine'
     const cite = document.createElement('cite')
@@ -298,8 +314,13 @@ function bubble(mine, who) {
     const aside = document.createElement('aside')
     li.appendChild(cite)
     li.appendChild(aside)
+    return { li, aside }
+}
+// Append a live bubble to the bottom of the conversation.
+function bubble(mine, who) {
+    const { li, aside } = makeBubble(mine, who)
     chatMsg.appendChild(li)
-    scroll()
+    bump()
     return aside
 }
 function sys(text) {
@@ -309,7 +330,7 @@ function sys(text) {
     aside.textContent = text
     li.appendChild(aside)
     chatMsg.appendChild(li)
-    scroll()
+    bump()
     return li
 }
 function abbrName(n) {
@@ -349,7 +370,12 @@ function renderBlob(aside, meta, blob) {
             a.className = 'file-btn'
             a.href = url
             a.download = meta.name || 'voice'
-            a.textContent = 'Download voice message'
+            const ic = document.createElement('i')
+            ic.className = 'ico ico-muzak'
+            const sp = document.createElement('span')
+            sp.textContent = 'Download voice message'
+            a.appendChild(ic)
+            a.appendChild(sp)
             aside.textContent = ''
             aside.appendChild(a)
         })
@@ -374,13 +400,36 @@ function renderBlob(aside, meta, blob) {
         a.appendChild(sp)
         aside.appendChild(a)
     }
-    scroll()
+    bump()
 }
 function revokeObjectUrls() {
     for (const url of objectUrls) URL.revokeObjectURL(url)
     objectUrls.clear()
 }
+// Render a decoded envelope into an (already created) aside.
+async function renderEnv(aside, env) {
+    if (env.k === 'text') {
+        renderText(aside, env.v)
+        return
+    }
+    if (env.k === 'fmeta') {
+        // fmeta = reference to a blob; fetch the ciphertext.
+        aside.textContent = 'Downloading…'
+        try {
+            const r = await apiRaw({ a: 'fetch', room, fid: env.fid, cid })
+            const decoded = await decryptFileResponse(r)
+            if (decoded.packed) await renderFile(aside, await unseal(decoded.packed))
+            else await renderBlob(aside, decoded.meta, decoded.blob)
+        } catch {
+            aside.textContent = 'File download failed'
+        }
+    }
+}
 async function deliver(msg) {
+    // Reserve this index before any async work so a concurrent history pull
+    // can't render the same message twice.
+    if (seenI.has(msg.i)) return
+    seenI.add(msg.i)
     let env
     try {
         env = JSON.parse(dec(await unseal(b64ToBytes(msg.p))))
@@ -390,24 +439,52 @@ async function deliver(msg) {
     }
     // Skip our own echoed message.
     if (env.mid && seenMid.has(env.mid)) return
-    if (env.k === 'text') {
-        renderText(bubble(env.cid === cid, env.name), env.v)
-        if (!warm && env.cid !== cid) sfx.recv()
-        return
-    }
-    if (env.k === 'fmeta') {
-        // fmeta = reference to a blob; fetch the ciphertext.
-        const aside = bubble(env.cid === cid, env.name)
-        aside.textContent = 'Downloading…'
-        try {
-            const r = await apiRaw({ a: 'fetch', room, fid: env.fid, cid })
-            const decoded = await decryptFileResponse(r)
-            if (decoded.packed) await renderFile(aside, await unseal(decoded.packed))
-            else await renderBlob(aside, decoded.meta, decoded.blob)
-            if (!warm && env.cid !== cid) sfx.recv()
-        } catch {
-            aside.textContent = 'File download failed'
+    if (env.mid) seenMid.add(env.mid)
+    const aside = bubble(env.cid === cid, env.name)
+    await renderEnv(aside, env)
+    if (!warm && env.cid !== cid) sfx.recv()
+}
+// Manually pull chat history. By default history is NOT fetched on join; this is
+// the only way to load it. Older messages are inserted at the top in chronological
+// (time) order and deduplicated against messages already shown live.
+let historyLoading = false
+async function loadHistory() {
+    if (historyLoading || !room) return
+    historyLoading = true
+    const tip = sys('Loading history…')
+    try {
+        const hist = []
+        let s = 0
+        // Page from the beginning; advance `s` past the highest index seen.
+        while (true) {
+            const r = await api({ a: 'poll', room, since: s, cid, limit: POLL_PAGE })
+            if (r.gone) break
+            for (const m of (r.msgs || [])) {
+                if (m.i > s) s = m.i
+                if (seenI.has(m.i)) continue
+                hist.push(m)
+            }
+            if (!r.more) break
         }
+        // Build in ascending order, then prepend as one batch (oldest at top).
+        const lis = []
+        for (const m of hist) {
+            if (seenI.has(m.i)) continue
+            seenI.add(m.i) // reserve before the async render
+            let env
+            try { env = JSON.parse(dec(await unseal(b64ToBytes(m.p)))) } catch { seenI.delete(m.i); continue }
+            if (env.mid && seenMid.has(env.mid)) continue // our own echo
+            const { li, aside } = makeBubble(env.cid === cid, env.name)
+            await renderEnv(aside, env)
+            if (env.mid) seenMid.add(env.mid)
+            lis.push(li)
+        }
+        if (lis.length) chatMsg.prepend(...lis)
+    } catch {
+        sys('Failed to load history')
+    } finally {
+        tip.remove()
+        historyLoading = false
     }
 }
 async function loop() {
@@ -425,6 +502,9 @@ async function loop() {
                 chatMsg.innerHTML = ''
                 revokeObjectUrls()
                 since = 0
+                // Server sequence restarts from 1 after a clear; drop stale
+                // reservations so re-used indices are not skipped as duplicates.
+                seenI.clear()
                 sys('Chat history has been cleared')
             }
             const msgs = r.msgs || []
@@ -628,19 +708,68 @@ async function toggleRecord() {
     // Auto-stop at the hard cap.
     recTimer = setTimeout(() => { try { rec && rec.stop() } catch {} }, MAX_VOICE_MS)
 }
+// Encode an AudioBuffer to a 16-bit PCM WAV blob. WAV needs no codec and
+// plays in every browser's <audio> element, sidestepping the Firefox
+// (Opus-in-Ogg/WebM) vs Chrome recording-format incompatibility that would
+// otherwise make the receiver fall back to a "Download voice message" link.
+function encodeWav(audioBuffer) {
+    const numCh = audioBuffer.numberOfChannels
+    const sampleRate = audioBuffer.sampleRate
+    const frames = audioBuffer.length
+    const bytesPerSample = 2
+    const blockAlign = numCh * bytesPerSample
+    const dataSize = frames * blockAlign
+    const out = new ArrayBuffer(44 + dataSize)
+    const view = new DataView(out)
+    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)) }
+    writeStr(0, 'RIFF'); view.setUint32(4, 36 + dataSize, true); writeStr(8, 'WAVE')
+    writeStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true)
+    view.setUint16(22, numCh, true); view.setUint32(24, sampleRate, true)
+    view.setUint32(28, sampleRate * blockAlign, true); view.setUint16(32, blockAlign, true)
+    view.setUint16(34, 16, true)
+    writeStr(36, 'data'); view.setUint32(40, dataSize, true)
+    const chans = []
+    for (let c = 0; c < numCh; c++) chans.push(audioBuffer.getChannelData(c))
+    let off = 44
+    for (let i = 0; i < frames; i++) {
+        for (let c = 0; c < numCh; c++) {
+            let s = Math.max(-1, Math.min(1, chans[c][i]))
+            s = s < 0 ? s * 0x8000 : s * 0x7FFF
+            view.setInt16(off, s, true)
+            off += 2
+        }
+    }
+    return new Blob([out], { type: 'audio/wav' })
+}
 async function onRecStop() {
     clearTimeout(recTimer); recTimer = null
     if (recStream) { recStream.getTracks().forEach((t) => t.stop()); recStream = null }
     if (recEl) { recEl.classList.remove('record'); recEl = null }
     const mime = (rec && rec.mimeType) || 'audio/webm'
-    const ext = (mime.includes('mp4') || mime.includes('aac')) ? 'mp4' : 'webm'
-    const blob = new Blob(recChunks, { type: mime })
+    const rawBlob = new Blob(recChunks, { type: mime })
     recChunks = []
     rec = null
-    if (!blob.size) return
+    if (!rawBlob.size) return
+    // Normalize to WAV on the sender so Chrome/Firefox/Safari can all play it.
+    let blob = rawBlob
+    let outMime = mime
+    let ext = (mime.includes('mp4') || mime.includes('aac')) ? 'mp4' : (mime.includes('wav') ? 'wav' : 'webm')
+    try {
+        const AC = window.AudioContext || window.webkitAudioContext
+        if (AC) {
+            const ac = new AC()
+            const decoded = await ac.decodeAudioData(await rawBlob.arrayBuffer())
+            blob = encodeWav(decoded)
+            outMime = 'audio/wav'
+            ext = 'wav'
+            if (ac.close) { try { ac.close() } catch {} }
+        }
+    } catch (e) {
+        console.warn('[chat] voice normalization to WAV failed; sending raw ' + mime + ':', e)
+    }
     const name = 'voice-' + Date.now() + '.' + ext
     sfx.send()
-    await sendFile(new File([blob], name, { type: mime }))
+    await sendFile(new File([blob], name, { type: outMime }))
 }
 function sessionDestroyed(title, body) {
     dead = true
@@ -650,6 +779,7 @@ function sessionDestroyed(title, body) {
     chatMsg.innerHTML = ''
     revokeObjectUrls()
     seenMid.clear()
+    seenI.clear()
     currentToken = ''
     history.replaceState(null, '', location.pathname)
     Uigg.alert((title || '') + (body ? '\n' + body : ''))
@@ -670,6 +800,7 @@ async function exitRoom() {
     pendingFiles.length = 0
     renderAttachments()
     seenMid.clear()
+    seenI.clear()
     currentToken = ''
     chatTitle.textContent = ''
     // drop #token so a refresh won't re-enter
@@ -678,7 +809,6 @@ async function exitRoom() {
 async function startChat() {
     if (logoEl) logoEl.setAttribute('hide', '')
     chatEl.removeAttribute('hide')
-    loadingLi = sys('Loading history…')
     warm = true
     loop()
 }
@@ -696,8 +826,8 @@ async function enterWithToken(tok) {
         try { stored = localStorage.getItem(storeKey) || '' } catch { }
         cid = stored || rndHex(crypto.getRandomValues(new Uint8Array(6)))
         if (!stored) { try { localStorage.setItem(storeKey, cid) } catch { } }
-        since = 0
         const hello = await api({ a: 'hello', room, cid })
+        since = (typeof hello.seq === 'number') ? hello.seq : 0
         chatTitle.textContent = typeof hello.online === 'number' ? hello.online + ' online' : ''
     } catch (err) {
         sys('Failed to connect to server: ' + err.message)
@@ -743,6 +873,7 @@ async function handleHashChange() {
         pendingFiles.length = 0
         renderAttachments()
         seenMid.clear()
+        seenI.clear()
         currentToken = ''
         chatTitle.textContent = ''
     }
@@ -847,6 +978,7 @@ clearBtn.addEventListener('click', async () => {
         await api({ a: 'clear', room, cid })
         chatMsg.innerHTML = ''
         revokeObjectUrls()
+        seenI.clear()
         sfx.del()
         sys('Chat history cleared')
     } catch {
@@ -869,11 +1001,24 @@ if (burnBtn) burnBtn.addEventListener('click', async () => {
         Uigg.alert('Destruction failed')
     }
 })
+// Manual history pull (default: history is NOT loaded on join).
+const downloadBtn = $('chat-title .ico-download')
+if (downloadBtn) downloadBtn.addEventListener('click', () => loadHistory())
+// Hover/focus tooltips: show the hovered button's description in the title <cite>.
+const chatTitleCite = $('chat-title > cite')
+$$('chat-title a.ico').forEach((btn) => {
+    const tip = () => { if (chatTitleCite) chatTitleCite.textContent = btn.getAttribute('data-tip') || '' }
+    const clear = () => { if (chatTitleCite) chatTitleCite.textContent = '' }
+    btn.addEventListener('mouseenter', tip)
+    btn.addEventListener('mouseleave', clear)
+    btn.addEventListener('focus', tip)
+    btn.addEventListener('blur', clear)
+})
 
 // Emot panel / lightbox / room list
 $$('chat-cont,chat-tip').forEach(el => el.classList.add('anime-fade-in'))
 const chatCont = $('chat-cont')
-const chatNew = () => scroll()
+const chatNew = () => { stickBottom = true; scroll() }
 chatNew()
 const emotBtn = $('chat-tool .ico-emot-smile')
 emotBtn?.addEventListener('click', () => {
