@@ -281,25 +281,25 @@ async function apiRaw(query, bytes) {
     if (!r.ok) throw new Error('http ' + r.status)
     return r
 }
-let stickBottom = true
-function nearBottom() {
-    return chatMsg.scrollHeight - chatMsg.scrollTop - chatMsg.clientHeight < 80
-}
-// Force scroll to bottom, but only while we're "stuck" to the bottom
-// (i.e. the user hasn't scrolled up to read history). Async height changes
-// such as an image/video finishing load keep us pinned via this flag.
+// Force scroll to the newest message. Called on append, on composer focus, and
+// when the soft keyboard resizes the viewport.
 function scroll() {
-    if (!stickBottom) return
     requestAnimationFrame(() => { chatMsg.scrollTop = chatMsg.scrollHeight })
 }
-// Called when new content is appended: stick to the bottom if we were already
-// there, then scroll. This survives later height growth from media loading.
+// Called when new content is appended.
 function bump() {
-    if (nearBottom()) stickBottom = true
     scroll()
 }
-// A manual scroll away from the bottom releases the stick.
-chatMsg.addEventListener('scroll', () => { if (!nearBottom()) stickBottom = false })
+// Mobile soft keyboard: opening/closing it resizes the message viewport without
+// a normal window resize. Re-pin to the newest message so the tail isn't pushed
+// out of view while typing.
+if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', scroll)
+} else {
+    window.addEventListener('resize', scroll)
+}
+// Focusing the composer re-pins to the bottom.
+chatControl.addEventListener('focus', scroll)
 // Build a message bubble's DOM (li + aside) WITHOUT inserting it.
 function makeBubble(mine, who) {
     const li = document.createElement('li')
@@ -1018,9 +1018,10 @@ $$('chat-title a.ico').forEach((btn) => {
 // Emot panel / lightbox / room list
 $$('chat-cont,chat-tip').forEach(el => el.classList.add('anime-fade-in'))
 const chatCont = $('chat-cont')
-const chatNew = () => { stickBottom = true; scroll() }
+const chatNew = () => scroll()
 chatNew()
 const emotBtn = $('chat-tool .ico-emot-smile')
+const emotTip = $('chat-tool chat-tip')
 emotBtn?.addEventListener('click', () => {
     const next = emotBtn.nextElementSibling
     next && (next.style.display = next.style.display === 'block' ? 'none' : 'block')
@@ -1138,6 +1139,10 @@ function renderAttachments() {
 }
 
 document.addEventListener('click', e => {
+    // Dismiss the emot panel when clicking anywhere outside the panel or its toggle button.
+    if (emotTip && emotTip.style.display === 'block' && !e.target.closest?.('chat-tip') && !e.target.closest?.('.ico-emot-smile')) {
+        emotTip.style.display = 'none'
+    }
     const s = e.target.closest?.('img.emot')
     if (s && s.closest('[uigg="emot"]')) {
         const tip = s.closest('chat-tip')
