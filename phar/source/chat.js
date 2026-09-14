@@ -30,6 +30,7 @@ let room = ''
 let cid = ''
 let displayName = ''
 let since = 0
+let online = 0
 let dead = false
 let idle = 0
 // Skip our own optimistic messages echoed back by poll().
@@ -496,7 +497,8 @@ async function loop() {
                 return
             }
             if (typeof r.online === 'number') {
-                chatTitle.textContent = r.online + ' online'
+                online = r.online
+                chatTitle.textContent = online + ' online'
             }
             if (typeof r.seq === 'number' && r.seq < since) {
                 chatMsg.innerHTML = ''
@@ -828,7 +830,8 @@ async function enterWithToken(tok) {
         if (!stored) { try { localStorage.setItem(storeKey, cid) } catch { } }
         const hello = await api({ a: 'hello', room, cid })
         since = (typeof hello.seq === 'number') ? hello.seq : 0
-        chatTitle.textContent = typeof hello.online === 'number' ? hello.online + ' online' : ''
+        online = typeof hello.online === 'number' ? hello.online : 0
+        chatTitle.textContent = online + ' online'
     } catch (err) {
         sys('Failed to connect to server: ' + err.message)
         return false
@@ -1170,6 +1173,9 @@ $$('chat-list li').forEach(li => {
 // Unload ping via sendBeacon (fallback: keepalive fetch) so the room is reclaimed.
 function beaconLeave() {
     if (!room || !cid || dead) return
+    // Solo room: skipping leave lets the 180s heartbeat timeout + sweep reclaim
+    // the room, so a mere refresh keeps our own history instead of nuking it.
+    if (online <= 1) return
     const body = JSON.stringify({ a: 'leave', room, cid })
     const url = location.pathname
     if (navigator.sendBeacon && navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }))) return
