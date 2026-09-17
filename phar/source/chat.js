@@ -45,7 +45,6 @@ function markSent(mid) {
     }
 }
 let warm = false
-let loadingLi = null
 const sfx = {
     _play(f) {
         try {
@@ -178,7 +177,6 @@ async function sealChunk(bytes) {
     return seal(bytes)
 }
 async function decryptFileResponse(response) {
-    if (!response.body) return { packed: new Uint8Array(await response.arrayBuffer()) }
     const reader = response.body.getReader()
     let pending = new Uint8Array(0)
     let ended = false
@@ -205,20 +203,7 @@ async function decryptFileResponse(response) {
     }
     const head = await take(FILE_MAGIC.length)
     if (!head.every((v, i) => v === FILE_MAGIC[i])) {
-        // Legacy: whole response is one AES-GCM record.
-        const rest = []
-        if (head.length) rest.push(head)
-        if (pending.length) { rest.push(pending); pending = new Uint8Array(0) }
-        while (!ended) {
-            const part = await reader.read()
-            if (part.done) { ended = true; break }
-            rest.push(part.value)
-        }
-        const total = rest.reduce((n, b) => n + b.length, 0)
-        const packed = new Uint8Array(total)
-        let at = 0
-        for (const b of rest) { packed.set(b, at); at += b.length }
-        return { packed }
+        throw new Error('unsupported file format (legacy client)')
     }
     let meta = null
     const parts = []
@@ -340,14 +325,6 @@ function abbrName(n) {
     if (n.length <= 16) return n
     return n.slice(0, 10) + '…' + ext
 }
-async function renderFile(aside, packed) {
-    if (packed.byteLength < 4) throw new Error('invalid file metadata')
-    const metaLen = new DataView(packed.buffer, packed.byteOffset, packed.byteLength).getUint32(0)
-    if (metaLen <= 0 || metaLen > packed.byteLength - 4) throw new Error('invalid file metadata')
-    const meta = JSON.parse(dec(packed.subarray(4, 4 + metaLen)))
-    const blob = new Blob([packed.subarray(4 + metaLen)], { type: meta.type || 'application/octet-stream' })
-    return renderBlob(aside, meta, blob)
-}
 function renderBlob(aside, meta, blob) {
     const url = URL.createObjectURL(blob)
     objectUrls.add(url)
@@ -419,8 +396,7 @@ async function renderEnv(aside, env) {
         try {
             const r = await apiRaw({ a: 'fetch', room, fid: env.fid, cid })
             const decoded = await decryptFileResponse(r)
-            if (decoded.packed) await renderFile(aside, await unseal(decoded.packed))
-            else await renderBlob(aside, decoded.meta, decoded.blob)
+            await renderBlob(aside, decoded.meta, decoded.blob)
         } catch {
             aside.textContent = 'File download failed'
         }
@@ -520,7 +496,6 @@ async function loop() {
                 await new Promise((res) => setTimeout(res, 0))
                 continue
             }
-            if (loadingLi) { loadingLi.remove(); loadingLi = null }
             warm = false
         } catch {
             // transient network error: keep calm and poll again
@@ -1020,9 +995,7 @@ $$('chat-title a.ico').forEach((btn) => {
 
 // Emot panel / lightbox / room list
 $$('chat-cont,chat-tip').forEach(el => el.classList.add('anime-fade-in'))
-const chatCont = $('chat-cont')
-const chatNew = () => scroll()
-chatNew()
+scroll()
 const emotBtn = $('chat-tool .ico-emot-smile')
 const emotTip = $('chat-tool chat-tip')
 emotBtn?.addEventListener('click', () => {
@@ -1162,12 +1135,6 @@ document.addEventListener('click', e => {
         $('chat')?.appendChild(pop)
     }
     if (e.target.closest('chat pop')) { e.target.closest('chat pop').remove() }
-})
-$$('chat-list li').forEach(li => {
-    li.addEventListener('click', () => {
-        chatCont && (chatCont.style.display = 'flex')
-        chatNew()
-    })
 })
 
 // Unload ping via sendBeacon (fallback: keepalive fetch) so the room is reclaimed.

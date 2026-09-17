@@ -56,7 +56,6 @@ chat-attachments {display: flex;flex-wrap: wrap;gap: 10px;padding: 5px 15px;
     &[hidden] {display: none;}
     .att {display: inline-flex;align-items: center;background: var(--eee);border-radius: 10px;max-width: 200px;
         span {overflow: hidden;text-overflow: ellipsis;white-space: nowrap;}
-        .att-x {cursor: pointer;}
     }
 }
 chat-control {height: 130px;position: relative;overflow: hidden;display: flex;
@@ -97,7 +96,7 @@ chat-control {height: 130px;position: relative;overflow: hidden;display: flex;
     chat-cont {
         chat-message {
             li {padding: .1rem;
-                cite {margin-bottom: .05rem;
+                cite {margin-bottom: .05rem;font-size: .2rem;
                     b {margin-right: .1rem;}
                 }
                 aside {border-radius: 0 .15rem .15rem .15rem;padding: .1rem .15rem;}
