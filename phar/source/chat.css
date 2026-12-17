@@ -73,7 +73,7 @@ chat-control {height: 130px;position: relative;overflow: hidden;display: flex;
     }
 }
 
-@media(max-width:640px){
+@media (width <= 640px){
     body {font-size: .22rem;
         &::before {backdrop-filter: blur(.1rem);}
     }
