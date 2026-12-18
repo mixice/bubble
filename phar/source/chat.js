@@ -334,6 +334,7 @@ function renderBlob(aside, meta, blob) {
         const img = document.createElement('img')
         img.src = url
         img.alt = meta.name
+        img.setAttribute('zoom', '')
         img.addEventListener('load', scroll)
         img.addEventListener('error', scroll)
         aside.appendChild(img)
@@ -1127,14 +1128,6 @@ document.addEventListener('click', e => {
         chatControl.focus()
         return
     }
-    if (e.target.matches?.('chat aside img:not(.emot)')) {
-        const imgSrc = e.target.getAttribute('src')
-        const pop = document.createElement('pop')
-        pop.className = 'anime-fade-in center'
-        pop.innerHTML = `<img src="${imgSrc}">`
-        $('chat')?.appendChild(pop)
-    }
-    if (e.target.closest('chat pop')) { e.target.closest('chat pop').remove() }
 })
 
 // Unload ping via sendBeacon (fallback: keepalive fetch) so the room is reclaimed.
