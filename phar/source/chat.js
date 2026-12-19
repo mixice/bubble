@@ -1,5 +1,4 @@
-let $ , $$
-// Hold init until the UIGG framework (ui.gg CDN) is ready.
+// Hold init until the UIGG framework (ui.gg CDN) is ready ($/$$ come from window in 3.2+).
 function whenUigg(cb) {
     if (window.Uigg && typeof window.Uigg.$ === 'function') { cb(); return }
     const t = setInterval(() => {
@@ -60,8 +59,6 @@ const sfx = {
 }
 
 function init() {
-    $ = window.Uigg.$
-    $$ = window.Uigg.$$
 const chatEl = document.querySelector('chat')
 const logoEl = document.querySelector('.logo')
 const copyBtn = $('chat-title .ico-copy')
@@ -131,7 +128,7 @@ if (copyBtn) copyBtn.addEventListener('click', async () => {
         await navigator.clipboard.writeText(url)
         Uigg.alert('Invitation link copied')
     } catch {
-        Uigg.alert('Copy failed: ' + url)
+        Uigg.alert('Copy failed: ' + Uigg.esc(url))
     }
 })
 
@@ -673,7 +670,7 @@ async function toggleRecord() {
         recorder = new MediaRecorder(stream, { mimeType: mime })
     } catch (e) {
         stream.getTracks().forEach((t) => t.stop())
-        Uigg.alert('Failed to start recorder: ' + e.message)
+        Uigg.alert('Failed to start recorder: ' + Uigg.esc(e.message))
         recStream = null
         return
     }
@@ -760,7 +757,7 @@ function sessionDestroyed(title, body) {
     seenI.clear()
     currentToken = ''
     history.replaceState(null, '', location.pathname)
-    Uigg.alert((title || '') + (body ? '\n' + body : ''))
+    Uigg.alert(Uigg.esc(title || '') + (body ? '<br>' + Uigg.esc(body) : ''))
 }
 async function exitRoom() {
     dead = true
